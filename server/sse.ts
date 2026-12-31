@@ -14,26 +14,43 @@ const SSE_BASE_HEADERS: Record<string, string> = {
  */
 export function createSseResponse(
   handler: (sendEvent: SseSendFn) => Promise<void>,
-  extraHeaders: Record<string, string> = {}
+  extraHeaders: Record<string, string> = {},
+  onCleanup?: () => void
 ): Response {
   const encoder = new TextEncoder();
+  let closed = false;
+  let cleanedUp = false;
+  let heartbeat: ReturnType<typeof setInterval> | null = null;
+
+  const runCleanupOnce = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    if (heartbeat) {
+      clearInterval(heartbeat);
+      heartbeat = null;
+    }
+    try {
+      onCleanup?.();
+    } catch {
+      // ignore cleanup errors
+    }
+  };
 
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
-      let closed = false;
-
       const safeEnqueue = (chunk: string) => {
         if (closed) return;
         try {
           controller.enqueue(encoder.encode(chunk));
         } catch {
           closed = true;
+          runCleanupOnce();
         }
       };
 
       safeEnqueue(": connected\n\n");
 
-      const heartbeat = setInterval(() => {
+      heartbeat = setInterval(() => {
         safeEnqueue(": keepalive\n\n");
       }, 4000);
 
@@ -42,14 +59,15 @@ export function createSseResponse(
       };
 
       const closeStream = () => {
-        if (closed) return;
-        closed = true;
-        clearInterval(heartbeat);
-        try {
-          controller.close();
-        } catch {
-          // Stream may already be closed if client disconnected
+        if (!closed) {
+          closed = true;
+          try {
+            controller.close();
+          } catch {
+            // Stream may already be closed if client disconnected
+          }
         }
+        runCleanupOnce();
       };
 
       void handler(sendEvent)
@@ -63,6 +81,10 @@ export function createSseResponse(
           });
         })
         .finally(closeStream);
+    },
+    cancel() {
+      closed = true;
+      runCleanupOnce();
     },
   });
 

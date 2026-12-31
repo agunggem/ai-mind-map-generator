@@ -34,27 +34,16 @@ export async function POST(request: Request): Promise<Response> {
   }
 
   const { aiLimiter } = getSharedRateLimiters();
-  const clientKey = getClientKeyFromHeaders(request.headers);
-
-  if (!aiLimiter.tryAcquireConcurrency(clientKey)) {
-    return Response.json(
-      {
-        error:
-          "Masih ada proses pembuatan mind map yang sedang berjalan dari perangkat Anda. Tunggu sebentar hingga selesai.",
-      },
-      { status: 429 }
-    );
-  }
+  const clientIp = getClientKeyFromHeaders(request.headers);
 
   let quotaCheck;
   try {
     quotaCheck = await consumeUserQuota(
       request.headers.get("cookie"),
-      clientKey,
+      clientIp,
       "mindmap"
     );
   } catch (error) {
-    aiLimiter.releaseConcurrency(clientKey);
     console.error("Quota database error:", error);
     return Response.json(
       { error: "Gagal memeriksa kuota pengguna di server. Coba lagi sebentar." },
@@ -71,7 +60,6 @@ export async function POST(request: Request): Promise<Response> {
   }
 
   if (!quotaCheck.allowed) {
-    aiLimiter.releaseConcurrency(clientKey);
     metric("mindmap.generated", 1, { outcome: "quota_exceeded" });
     return Response.json(
       {
@@ -85,28 +73,41 @@ export async function POST(request: Request): Promise<Response> {
 
   const userCode = quotaCheck.status.userCode;
 
-  return createSseResponse(async (sendEvent) => {
-    const startedAt = performance.now();
-    try {
-      const { mindMap, modelUsed } = await generateMindMap(validation.text);
-      metric("mindmap.generated", 1, { outcome: "success", model: modelUsed });
-      metric("mindmap.duration_ms", performance.now() - startedAt, {
-        outcome: "success",
-      });
-      sendEvent("result", mindMap);
-    } catch (error) {
-      console.error("Error generating mind map:", error);
-      // Refund quota so users never lose credits on upstream AI failure
-      await refundUserQuota(userCode, "refund_mindmap_error");
-      metric("mindmap.generated", 1, { outcome: "error" });
-      metric("mindmap.duration_ms", performance.now() - startedAt, {
-        outcome: "error",
-      });
-      sendEvent("error", {
-        error: formatGeminiErrorMessage(error, "mindmap"),
-      });
-    } finally {
-      aiLimiter.releaseConcurrency(clientKey);
-    }
-  }, extraHeaders);
+  // Per-user concurrency guard with auto-expiring lease (won't block other users on same WiFi)
+  if (!aiLimiter.tryAcquireConcurrency(userCode)) {
+    await refundUserQuota(userCode, "refund_concurrent_limit");
+    return Response.json(
+      {
+        error:
+          "Masih ada proses pembuatan mind map yang sedang berjalan dari perangkat Anda. Tunggu sebentar hingga selesai.",
+      },
+      { status: 429, headers: extraHeaders }
+    );
+  }
+
+  return createSseResponse(
+    async (sendEvent) => {
+      const startedAt = performance.now();
+      try {
+        const { mindMap, modelUsed } = await generateMindMap(validation.text);
+        metric("mindmap.generated", 1, { outcome: "success", model: modelUsed });
+        metric("mindmap.duration_ms", performance.now() - startedAt, {
+          outcome: "success",
+        });
+        sendEvent("result", mindMap);
+      } catch (error) {
+        console.error("Error generating mind map:", error);
+        await refundUserQuota(userCode, "refund_mindmap_error");
+        metric("mindmap.generated", 1, { outcome: "error" });
+        metric("mindmap.duration_ms", performance.now() - startedAt, {
+          outcome: "error",
+        });
+        sendEvent("error", {
+          error: formatGeminiErrorMessage(error, "mindmap"),
+        });
+      }
+    },
+    extraHeaders,
+    () => aiLimiter.releaseConcurrency(userCode)
+  );
 }

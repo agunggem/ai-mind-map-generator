@@ -113,22 +113,25 @@ export function requiresAiForDocument(fileName: string, mimeType: string): boole
 
 export class SlidingWindowLimiter {
   private readonly timestamps = new Map<string, number[]>();
-  private readonly activeCounts = new Map<string, number>();
+  private readonly activeLeases = new Map<string, number[]>();
   private readonly limitWindow: number;
   private readonly windowMs: number;
   private readonly limitDay: number;
   private readonly maxConcurrent: number;
+  private readonly leaseTtlMs: number;
 
   constructor(options: {
     limitWindow: number;
     windowMs: number;
     limitDay: number;
     maxConcurrent?: number;
+    leaseTtlMs?: number;
   }) {
     this.limitWindow = options.limitWindow;
     this.windowMs = options.windowMs;
     this.limitDay = options.limitDay;
     this.maxConcurrent = options.maxConcurrent ?? 2;
+    this.leaseTtlMs = options.leaseTtlMs ?? 90_000;
 
     const cleanup = setInterval(() => this.prune(), TEN_MINUTES_MS);
     cleanup.unref();
@@ -235,20 +238,27 @@ export class SlidingWindowLimiter {
   }
 
   tryAcquireConcurrency(key: string): boolean {
-    const current = this.activeCounts.get(key) ?? 0;
-    if (current >= this.maxConcurrent) {
+    const now = Date.now();
+    const cutoff = now - this.leaseTtlMs;
+    const active = (this.activeLeases.get(key) ?? []).filter((ts) => ts > cutoff);
+    if (active.length >= this.maxConcurrent) {
+      this.activeLeases.set(key, active);
       return false;
     }
-    this.activeCounts.set(key, current + 1);
+    active.push(now);
+    this.activeLeases.set(key, active);
     return true;
   }
 
   releaseConcurrency(key: string) {
-    const current = this.activeCounts.get(key) ?? 0;
-    if (current <= 1) {
-      this.activeCounts.delete(key);
+    const now = Date.now();
+    const cutoff = now - this.leaseTtlMs;
+    const active = (this.activeLeases.get(key) ?? []).filter((ts) => ts > cutoff);
+    if (active.length <= 1) {
+      this.activeLeases.delete(key);
     } else {
-      this.activeCounts.set(key, current - 1);
+      active.shift();
+      this.activeLeases.set(key, active);
     }
   }
 }
@@ -269,7 +279,8 @@ export function createRateLimiters() {
     limitWindow: aiPer10Min,
     windowMs: TEN_MINUTES_MS,
     limitDay: aiPerDay,
-    maxConcurrent: 1,
+    maxConcurrent: 2,
+    leaseTtlMs: 90_000,
   });
 
   const globalAiLimiter = new SlidingWindowLimiter({

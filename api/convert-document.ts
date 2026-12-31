@@ -214,17 +214,6 @@ export async function POST(request: Request): Promise<Response> {
   let consumedUserCode: string | null = null;
 
   if (needsAi) {
-    if (!aiLimiter.tryAcquireConcurrency(clientKey)) {
-      await cleanupBlob();
-      return Response.json(
-        {
-          error:
-            "Masih ada proses AI yang sedang berjalan dari perangkat Anda. Tunggu proses sebelumnya selesai.",
-        },
-        { status: 429 }
-      );
-    }
-
     let quotaCheck;
     try {
       quotaCheck = await consumeUserQuota(
@@ -233,7 +222,6 @@ export async function POST(request: Request): Promise<Response> {
         "convert_ai"
       );
     } catch (error) {
-      aiLimiter.releaseConcurrency(clientKey);
       await cleanupBlob();
       console.error("Quota database error:", error);
       return Response.json(
@@ -251,7 +239,6 @@ export async function POST(request: Request): Promise<Response> {
     }
 
     if (!quotaCheck.allowed) {
-      aiLimiter.releaseConcurrency(clientKey);
       await cleanupBlob();
       metric("document.converted", 1, { outcome: "quota_exceeded" });
       return Response.json(
@@ -265,46 +252,63 @@ export async function POST(request: Request): Promise<Response> {
     }
 
     consumedUserCode = quotaCheck.status.userCode;
+
+    if (!aiLimiter.tryAcquireConcurrency(consumedUserCode)) {
+      await refundUserQuota(consumedUserCode, "refund_concurrent_limit");
+      await cleanupBlob();
+      return Response.json(
+        {
+          error:
+            "Masih ada proses AI yang sedang berjalan dari perangkat Anda. Tunggu proses sebelumnya selesai.",
+        },
+        { status: 429, headers: extraHeaders }
+      );
+    }
   }
 
-  return createSseResponse(async (sendEvent) => {
-    const startedAt = performance.now();
-    try {
-      const result = await withRetry(() =>
-        convertDocumentBuffer(buffer, fileName, mimeType, getGeminiClient)
-      );
-      metric("document.converted", 1, {
-        outcome: "success",
-        method: result.method,
-      });
-      metric(
-        "document.conversion_duration_ms",
-        performance.now() - startedAt,
-        { outcome: "success", method: result.method }
-      );
-      sendEvent("result", result);
-    } catch (error) {
-      console.error("Error converting document:", error);
-      if (consumedUserCode) {
-        await refundUserQuota(consumedUserCode, "refund_convert_error");
+  return createSseResponse(
+    async (sendEvent) => {
+      const startedAt = performance.now();
+      try {
+        const result = await withRetry(() =>
+          convertDocumentBuffer(buffer, fileName, mimeType, getGeminiClient)
+        );
+        metric("document.converted", 1, {
+          outcome: "success",
+          method: result.method,
+        });
+        metric(
+          "document.conversion_duration_ms",
+          performance.now() - startedAt,
+          { outcome: "success", method: result.method }
+        );
+        sendEvent("result", result);
+      } catch (error) {
+        console.error("Error converting document:", error);
+        if (consumedUserCode) {
+          await refundUserQuota(consumedUserCode, "refund_convert_error");
+        }
+        metric("document.converted", 1, {
+          outcome: "error",
+          method: needsAi ? "ai-ocr" : "parser",
+        });
+        metric(
+          "document.conversion_duration_ms",
+          performance.now() - startedAt,
+          { outcome: "error" }
+        );
+        sendEvent("error", {
+          error: formatGeminiErrorMessage(error, "convert"),
+        });
+      } finally {
+        await cleanupBlob();
       }
-      metric("document.converted", 1, {
-        outcome: "error",
-        method: needsAi ? "ai-ocr" : "parser",
-      });
-      metric(
-        "document.conversion_duration_ms",
-        performance.now() - startedAt,
-        { outcome: "error" }
-      );
-      sendEvent("error", {
-        error: formatGeminiErrorMessage(error, "convert"),
-      });
-    } finally {
-      await cleanupBlob();
-      if (needsAi) {
-        aiLimiter.releaseConcurrency(clientKey);
+    },
+    extraHeaders,
+    () => {
+      if (consumedUserCode) {
+        aiLimiter.releaseConcurrency(consumedUserCode);
       }
     }
-  }, extraHeaders);
+  );
 }
