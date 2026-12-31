@@ -5,7 +5,7 @@ import {
   getErrorStatus,
   getOrderedModels,
   markModelRateLimited,
-} from "./geminiClient";
+} from "./geminiClient.js";
 
 const MAX_ZIP_ENTRIES = 500;
 const MAX_UNCOMPRESSED_BYTES = 50 * 1024 * 1024; // 50 MB zip-bomb guard

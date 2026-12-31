@@ -1,18 +1,18 @@
 import { metric } from "@vercel/functions";
-import { getUploadMaxBytes, getUploadMaxMbLabel } from "../server/config";
-import { convertDocumentBuffer } from "../server/documentConverter";
+import { getUploadMaxBytes, getUploadMaxMbLabel } from "../server/config.js";
+import { convertDocumentBuffer } from "../server/documentConverter.js";
 import {
   formatGeminiErrorMessage,
   getGeminiClient,
   withRetry,
-} from "../server/geminiClient";
+} from "../server/geminiClient.js";
 import {
   buildRateLimitHeaders,
   getClientKeyFromHeaders,
   getSharedRateLimiters,
   requiresAiForDocument,
-} from "../server/rateLimiter";
-import { createSseResponse } from "../server/sse";
+} from "../server/rateLimiter.js";
+import { createSseResponse } from "../server/sse.js";
 
 export async function POST(request: Request): Promise<Response> {
   const { aiLimiter, globalAiLimiter, uploadLimiter } = getSharedRateLimiters();

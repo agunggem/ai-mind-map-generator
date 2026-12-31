@@ -4,25 +4,25 @@ import type { Request, Response, NextFunction } from "express";
 import path from "path";
 import { fileURLToPath } from "url";
 import multer from "multer";
-import { getUploadMaxBytes, getUploadMaxMbLabel } from "./server/config";
-import { convertDocumentBuffer } from "./server/documentConverter";
+import { getUploadMaxBytes, getUploadMaxMbLabel } from "./server/config.js";
+import { convertDocumentBuffer } from "./server/documentConverter.js";
 import {
   formatGeminiErrorMessage,
   getGeminiClient,
   withRetry,
-} from "./server/geminiClient";
+} from "./server/geminiClient.js";
 import {
   generateMindMap,
   validateDocumentText,
-} from "./server/mindmapService";
+} from "./server/mindmapService.js";
 import {
   buildRateLimitHeaders,
   getClientKey,
   getSharedRateLimiters,
   requiresAiForDocument,
   type QuotaSnapshot,
-} from "./server/rateLimiter";
-import { startExpressSseStream } from "./server/sse";
+} from "./server/rateLimiter.js";
+import { startExpressSseStream } from "./server/sse.js";
 
 dotenv.config({ path: ".env.local" });
 dotenv.config();

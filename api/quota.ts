@@ -2,7 +2,7 @@ import {
   buildRateLimitHeaders,
   getClientKeyFromHeaders,
   getSharedRateLimiters,
-} from "../server/rateLimiter";
+} from "../server/rateLimiter.js";
 
 export async function GET(request: Request): Promise<Response> {
   const { aiLimiter } = getSharedRateLimiters();

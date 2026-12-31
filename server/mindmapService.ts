@@ -2,14 +2,14 @@ import {
   MAX_AI_INPUT_LENGTH,
   MAX_DOCUMENT_LENGTH,
   MAX_TREE_DEPTH,
-} from "./config";
+} from "./config.js";
 import {
   getErrorStatus,
   getGeminiClient,
   getOrderedModels,
   markModelRateLimited,
   withRetry,
-} from "./geminiClient";
+} from "./geminiClient.js";
 
 export const SYSTEM_INSTRUCTION = `You are an expert at analyzing documents and summarizing them into a concise, well-structured hierarchical mind map.
 Your output must be only a single valid JSON object.

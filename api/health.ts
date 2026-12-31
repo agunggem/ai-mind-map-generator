@@ -1,4 +1,4 @@
-import { getUploadMaxBytes, IS_VERCEL } from "../server/config";
+import { getUploadMaxBytes, IS_VERCEL } from "../server/config.js";
 
 export async function GET(): Promise<Response> {
   return Response.json(

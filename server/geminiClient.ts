@@ -1,5 +1,5 @@
 import { GoogleGenAI } from "@google/genai";
-import { getConfiguredModels } from "./config";
+import { getConfiguredModels } from "./config.js";
 
 let aiClient: GoogleGenAI | null = null;
 let cachedApiKey: string | undefined;

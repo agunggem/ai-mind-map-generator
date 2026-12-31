@@ -1,15 +1,15 @@
 import { metric } from "@vercel/functions";
-import { formatGeminiErrorMessage } from "../server/geminiClient";
+import { formatGeminiErrorMessage } from "../server/geminiClient.js";
 import {
   generateMindMap,
   validateDocumentText,
-} from "../server/mindmapService";
+} from "../server/mindmapService.js";
 import {
   buildRateLimitHeaders,
   getClientKeyFromHeaders,
   getSharedRateLimiters,
-} from "../server/rateLimiter";
-import { createSseResponse } from "../server/sse";
+} from "../server/rateLimiter.js";
+import { createSseResponse } from "../server/sse.js";
 
 export async function POST(request: Request): Promise<Response> {
   let body: { documentText?: unknown } | undefined;
