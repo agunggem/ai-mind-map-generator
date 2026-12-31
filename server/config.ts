@@ -2,6 +2,9 @@ export const MAX_DOCUMENT_LENGTH = 500_000;
 export const MAX_AI_INPUT_LENGTH = 120_000;
 export const MAX_TREE_DEPTH = 20;
 
+// Safe threshold below Vercel Functions' 4.5 MB request body ceiling
+export const VERCEL_DIRECT_UPLOAD_MAX_BYTES = Math.floor(3.8 * 1024 * 1024);
+
 export const DEFAULT_GEMINI_MODELS = [
   "gemini-helium",
   "gemini-3.5-flash-lite",
@@ -10,16 +13,26 @@ export const DEFAULT_GEMINI_MODELS = [
 
 export const IS_VERCEL = Boolean(process.env.VERCEL);
 
+export function isBlobUploadEnabled(): boolean {
+  return Boolean(process.env.BLOB_READ_WRITE_TOKEN?.trim());
+}
+
+export function getDirectUploadMaxBytes(): number {
+  return IS_VERCEL ? VERCEL_DIRECT_UPLOAD_MAX_BYTES : getUploadMaxBytes();
+}
+
 export function getUploadMaxBytes(): number {
-  const defaultMb = IS_VERCEL ? 4 : 20;
+  const canUseLargeUpload = !IS_VERCEL || isBlobUploadEnabled();
+  const defaultMb = canUseLargeUpload ? 20 : 4;
   const raw = process.env.MAX_UPLOAD_MB;
   if (!raw) return defaultMb * 1024 * 1024;
   const parsed = Number.parseFloat(raw);
   if (!Number.isFinite(parsed) || parsed <= 0) {
     return defaultMb * 1024 * 1024;
   }
-  // Vercel Functions enforce a 4.5 MB request body ceiling
-  const cappedMb = IS_VERCEL ? Math.min(parsed, 4.2) : Math.min(parsed, 50);
+  const cappedMb = canUseLargeUpload
+    ? Math.min(parsed, 50)
+    : Math.min(parsed, 4.2);
   return Math.floor(cappedMb * 1024 * 1024);
 }
 

@@ -1,4 +1,7 @@
+import { upload } from '@vercel/blob/client';
 import type { MindMapNode } from '../types';
+
+const DEFAULT_DIRECT_UPLOAD_MAX_BYTES = Math.floor(3.8 * 1024 * 1024);
 
 async function parseApiResponse<T>(response: Response, fallbackError: string): Promise<T> {
   const contentType = (response.headers.get('content-type') || '').toLowerCase();
@@ -10,7 +13,7 @@ async function parseApiResponse<T>(response: Response, fallbackError: string): P
         throw new Error(data.error);
       }
       throw new Error(
-        'Ukuran berkas atau permintaan melebihi batas server (maksimal 4 MB pada deployment serverless Vercel).'
+        'Ukuran berkas melebihi batas maksimum yang diizinkan server (20 MB).'
       );
     }
 
@@ -121,7 +124,77 @@ export interface ConvertedDocumentResult {
   method: 'direct' | 'parser' | 'ai-ocr';
 }
 
+export interface ApiHealthStatus {
+  status: string;
+  runtime: 'vercel' | 'node';
+  configured: boolean;
+  maxUploadBytes: number;
+  directUploadMaxBytes?: number;
+  blobUploadEnabled?: boolean;
+}
+
+let cachedHealth: ApiHealthStatus | null = null;
+let pendingHealthRequest: Promise<ApiHealthStatus | null> | null = null;
+
+export const fetchApiHealth = async (): Promise<ApiHealthStatus | null> => {
+  if (cachedHealth) return cachedHealth;
+  if (pendingHealthRequest) return pendingHealthRequest;
+
+  pendingHealthRequest = (async () => {
+    try {
+      const response = await fetch('/api/health');
+      if (!response.ok) return null;
+      const data = (await response.json()) as ApiHealthStatus;
+      cachedHealth = data;
+      return data;
+    } catch {
+      return null;
+    } finally {
+      pendingHealthRequest = null;
+    }
+  })();
+
+  return pendingHealthRequest;
+};
+
+function sanitizeUploadPathname(fileName: string): string {
+  const cleaned = (fileName || 'dokumen')
+    .replace(/[^a-zA-Z0-9._-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 120);
+  return `tmp-uploads/${cleaned || 'dokumen'}`;
+}
+
 export const convertDocumentFile = async (file: File): Promise<ConvertedDocumentResult> => {
+  const health = await fetchApiHealth();
+  const directLimit = health?.directUploadMaxBytes ?? DEFAULT_DIRECT_UPLOAD_MAX_BYTES;
+  const shouldUseBlob = Boolean(health?.blobUploadEnabled) && file.size > directLimit;
+
+  if (shouldUseBlob) {
+    const blob = await upload(sanitizeUploadPathname(file.name), file, {
+      access: 'private',
+      handleUploadUrl: '/api/blob-upload',
+      multipart: file.size > 5 * 1024 * 1024,
+    });
+
+    const response = await fetch('/api/convert-document', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        blobPathname: blob.pathname,
+        fileName: file.name,
+        mimeType: file.type,
+      }),
+    });
+
+    return await parseApiResponse<ConvertedDocumentResult>(
+      response,
+      'Gagal mengonversi dokumen'
+    );
+  }
+
   const formData = new FormData();
   formData.append('file', file);
 
@@ -150,23 +223,6 @@ export const fetchUserQuota = async (): Promise<UserQuotaStatus | null> => {
     const response = await fetch('/api/quota');
     if (!response.ok) return null;
     return (await response.json()) as UserQuotaStatus;
-  } catch {
-    return null;
-  }
-};
-
-export interface ApiHealthStatus {
-  status: string;
-  runtime: 'vercel' | 'node';
-  configured: boolean;
-  maxUploadBytes: number;
-}
-
-export const fetchApiHealth = async (): Promise<ApiHealthStatus | null> => {
-  try {
-    const response = await fetch('/api/health');
-    if (!response.ok) return null;
-    return (await response.json()) as ApiHealthStatus;
   } catch {
     return null;
   }

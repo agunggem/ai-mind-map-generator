@@ -4,7 +4,12 @@ import type { Request, Response, NextFunction } from "express";
 import path from "path";
 import { fileURLToPath } from "url";
 import multer from "multer";
-import { getUploadMaxBytes, getUploadMaxMbLabel } from "./server/config.js";
+import {
+  getDirectUploadMaxBytes,
+  getUploadMaxBytes,
+  getUploadMaxMbLabel,
+  isBlobUploadEnabled,
+} from "./server/config.js";
 import { convertDocumentBuffer } from "./server/documentConverter.js";
 import {
   formatGeminiErrorMessage,
@@ -70,6 +75,8 @@ async function createApp() {
       runtime: "node",
       configured: Boolean(process.env.GEMINI_API_KEY?.trim()),
       maxUploadBytes: getUploadMaxBytes(),
+      directUploadMaxBytes: getDirectUploadMaxBytes(),
+      blobUploadEnabled: isBlobUploadEnabled(),
     });
   });
 

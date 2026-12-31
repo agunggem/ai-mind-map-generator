@@ -84,7 +84,7 @@ const App: React.FC = () => {
   const [viewMode, setViewMode] = useState<ViewMode>('split');
   const [hasEnteredApp, setHasEnteredApp] = useState<boolean>(false);
   const [quota, setQuota] = useState<UserQuotaStatus | null>(null);
-  const [maxUploadBytes, setMaxUploadBytes] = useState<number>(4 * 1024 * 1024);
+  const [maxUploadBytes, setMaxUploadBytes] = useState<number>(20 * 1024 * 1024);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const refreshQuota = useCallback(async () => {
@@ -95,13 +95,16 @@ const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    void fetchApiHealth().then((health) => {
+      if (health?.maxUploadBytes) {
+        setMaxUploadBytes(health.maxUploadBytes);
+      }
+    });
+  }, []);
+
+  useEffect(() => {
     if (hasEnteredApp) {
       void refreshQuota();
-      void fetchApiHealth().then((health) => {
-        if (health?.maxUploadBytes) {
-          setMaxUploadBytes(health.maxUploadBytes);
-        }
-      });
     }
   }, [hasEnteredApp, refreshQuota]);
 
