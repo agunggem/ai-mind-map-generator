@@ -12,7 +12,10 @@ import {
   withRetry,
 } from "../server/geminiClient.js";
 import {
-  buildRateLimitHeaders,
+  consumeUserQuota,
+  refundUserQuota,
+} from "../server/quotaStore.js";
+import {
   getClientKeyFromHeaders,
   getSharedRateLimiters,
   requiresAiForDocument,
@@ -48,7 +51,7 @@ async function readStreamToBuffer(
 }
 
 export async function POST(request: Request): Promise<Response> {
-  const { aiLimiter, globalAiLimiter, uploadLimiter } = getSharedRateLimiters();
+  const { aiLimiter, uploadLimiter } = getSharedRateLimiters();
   const clientKey = getClientKeyFromHeaders(request.headers);
   const contentType = (request.headers.get("content-type") || "").toLowerCase();
   const maxBytes = getUploadMaxBytes();
@@ -207,7 +210,8 @@ export async function POST(request: Request): Promise<Response> {
   }
 
   const needsAi = requiresAiForDocument(fileName, mimeType);
-  let rateLimitHeaders: Record<string, string> = {};
+  const extraHeaders: Record<string, string> = {};
+  let consumedUserCode: string | null = null;
 
   if (needsAi) {
     if (!aiLimiter.tryAcquireConcurrency(clientKey)) {
@@ -216,48 +220,51 @@ export async function POST(request: Request): Promise<Response> {
         {
           error:
             "Masih ada proses AI yang sedang berjalan dari perangkat Anda. Tunggu proses sebelumnya selesai.",
-          quota: aiLimiter.getQuota(clientKey),
         },
         { status: 429 }
       );
     }
 
-    if (globalAiLimiter.getQuota("global").remainingDay === 0) {
+    let quotaCheck;
+    try {
+      quotaCheck = await consumeUserQuota(
+        request.headers.get("cookie"),
+        clientKey,
+        "convert_ai"
+      );
+    } catch (error) {
       aiLimiter.releaseConcurrency(clientKey);
       await cleanupBlob();
+      console.error("Quota database error:", error);
       return Response.json(
-        {
-          error:
-            "Kuota harian bersama aplikasi ini sedang penuh. Silakan coba lagi nanti.",
-          quota: aiLimiter.getQuota(clientKey),
-        },
-        { status: 429 }
+        { error: "Gagal memeriksa kuota pengguna di server. Coba lagi sebentar." },
+        { status: 500 }
       );
     }
 
-    const aiCheck = aiLimiter.consume(clientKey);
-    rateLimitHeaders = buildRateLimitHeaders(aiCheck.snapshot);
-    if (!aiCheck.allowed) {
+    extraHeaders["X-RateLimit-Limit"] = String(quotaCheck.status.totalQuota);
+    extraHeaders["X-RateLimit-Remaining"] = String(
+      quotaCheck.status.remainingQuota
+    );
+    if (quotaCheck.setCookieHeader) {
+      extraHeaders["Set-Cookie"] = quotaCheck.setCookieHeader;
+    }
+
+    if (!quotaCheck.allowed) {
       aiLimiter.releaseConcurrency(clientKey);
       await cleanupBlob();
-      metric("document.converted", 1, { outcome: "rate_limited" });
+      metric("document.converted", 1, { outcome: "quota_exceeded" });
       return Response.json(
         {
-          error: aiCheck.reason,
-          retryAfterSec: aiCheck.retryAfterSec,
-          quota: aiCheck.snapshot,
+          error: quotaCheck.reason,
+          code: "QUOTA_EXCEEDED",
+          quota: quotaCheck.status,
         },
-        {
-          status: 429,
-          headers: {
-            ...rateLimitHeaders,
-            "Retry-After": String(aiCheck.retryAfterSec),
-          },
-        }
+        { status: 402, headers: extraHeaders }
       );
     }
 
-    globalAiLimiter.consume("global");
+    consumedUserCode = quotaCheck.status.userCode;
   }
 
   return createSseResponse(async (sendEvent) => {
@@ -278,6 +285,9 @@ export async function POST(request: Request): Promise<Response> {
       sendEvent("result", result);
     } catch (error) {
       console.error("Error converting document:", error);
+      if (consumedUserCode) {
+        await refundUserQuota(consumedUserCode, "refund_convert_error");
+      }
       metric("document.converted", 1, {
         outcome: "error",
         method: needsAi ? "ai-ocr" : "parser",
@@ -296,5 +306,5 @@ export async function POST(request: Request): Promise<Response> {
         aiLimiter.releaseConcurrency(clientKey);
       }
     }
-  }, rateLimitHeaders);
+  }, extraHeaders);
 }

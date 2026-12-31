@@ -5,7 +5,10 @@ import {
   validateDocumentText,
 } from "../server/mindmapService.js";
 import {
-  buildRateLimitHeaders,
+  consumeUserQuota,
+  refundUserQuota,
+} from "../server/quotaStore.js";
+import {
   getClientKeyFromHeaders,
   getSharedRateLimiters,
 } from "../server/rateLimiter.js";
@@ -30,7 +33,7 @@ export async function POST(request: Request): Promise<Response> {
     );
   }
 
-  const { aiLimiter, globalAiLimiter } = getSharedRateLimiters();
+  const { aiLimiter } = getSharedRateLimiters();
   const clientKey = getClientKeyFromHeaders(request.headers);
 
   if (!aiLimiter.tryAcquireConcurrency(clientKey)) {
@@ -38,47 +41,49 @@ export async function POST(request: Request): Promise<Response> {
       {
         error:
           "Masih ada proses pembuatan mind map yang sedang berjalan dari perangkat Anda. Tunggu sebentar hingga selesai.",
-        quota: aiLimiter.getQuota(clientKey),
       },
       { status: 429 }
     );
   }
 
-  if (globalAiLimiter.getQuota("global").remainingDay === 0) {
+  let quotaCheck;
+  try {
+    quotaCheck = await consumeUserQuota(
+      request.headers.get("cookie"),
+      clientKey,
+      "mindmap"
+    );
+  } catch (error) {
     aiLimiter.releaseConcurrency(clientKey);
+    console.error("Quota database error:", error);
     return Response.json(
-      {
-        error:
-          "Kuota harian bersama aplikasi ini sedang penuh. Silakan coba lagi nanti.",
-        quota: aiLimiter.getQuota(clientKey),
-      },
-      { status: 429 }
+      { error: "Gagal memeriksa kuota pengguna di server. Coba lagi sebentar." },
+      { status: 500 }
     );
   }
 
-  const aiCheck = aiLimiter.consume(clientKey);
-  const rateLimitHeaders = buildRateLimitHeaders(aiCheck.snapshot);
+  const extraHeaders: Record<string, string> = {
+    "X-RateLimit-Limit": String(quotaCheck.status.totalQuota),
+    "X-RateLimit-Remaining": String(quotaCheck.status.remainingQuota),
+  };
+  if (quotaCheck.setCookieHeader) {
+    extraHeaders["Set-Cookie"] = quotaCheck.setCookieHeader;
+  }
 
-  if (!aiCheck.allowed) {
+  if (!quotaCheck.allowed) {
     aiLimiter.releaseConcurrency(clientKey);
-    metric("mindmap.generated", 1, { outcome: "rate_limited" });
+    metric("mindmap.generated", 1, { outcome: "quota_exceeded" });
     return Response.json(
       {
-        error: aiCheck.reason,
-        retryAfterSec: aiCheck.retryAfterSec,
-        quota: aiCheck.snapshot,
+        error: quotaCheck.reason,
+        code: "QUOTA_EXCEEDED",
+        quota: quotaCheck.status,
       },
-      {
-        status: 429,
-        headers: {
-          ...rateLimitHeaders,
-          "Retry-After": String(aiCheck.retryAfterSec),
-        },
-      }
+      { status: 402, headers: extraHeaders }
     );
   }
 
-  globalAiLimiter.consume("global");
+  const userCode = quotaCheck.status.userCode;
 
   return createSseResponse(async (sendEvent) => {
     const startedAt = performance.now();
@@ -91,6 +96,8 @@ export async function POST(request: Request): Promise<Response> {
       sendEvent("result", mindMap);
     } catch (error) {
       console.error("Error generating mind map:", error);
+      // Refund quota so users never lose credits on upstream AI failure
+      await refundUserQuota(userCode, "refund_mindmap_error");
       metric("mindmap.generated", 1, { outcome: "error" });
       metric("mindmap.duration_ms", performance.now() - startedAt, {
         outcome: "error",
@@ -101,5 +108,5 @@ export async function POST(request: Request): Promise<Response> {
     } finally {
       aiLimiter.releaseConcurrency(clientKey);
     }
-  }, rateLimitHeaders);
+  }, extraHeaders);
 }

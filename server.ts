@@ -5,6 +5,14 @@ import path from "path";
 import { fileURLToPath } from "url";
 import multer from "multer";
 import {
+  buildAdminCookieHeader,
+  buildClearAdminCookieHeader,
+  createAdminSessionToken,
+  isAdminConfigured,
+  isRequestAdminAuthorized,
+  verifyAdminPassword,
+} from "./server/adminAuth.js";
+import {
   getDirectUploadMaxBytes,
   getUploadMaxBytes,
   getUploadMaxMbLabel,
@@ -21,11 +29,19 @@ import {
   validateDocumentText,
 } from "./server/mindmapService.js";
 import {
-  buildRateLimitHeaders,
+  adminCreateVouchers,
+  adminGetOverview,
+  adminTopUpUser,
+  consumeUserQuota,
+  isPostgresConfigured,
+  redeemVoucherForUser,
+  refundUserQuota,
+  resolveUserIdentity,
+} from "./server/quotaStore.js";
+import {
   getClientKey,
   getSharedRateLimiters,
   requiresAiForDocument,
-  type QuotaSnapshot,
 } from "./server/rateLimiter.js";
 import { startExpressSseStream } from "./server/sse.js";
 
@@ -47,15 +63,9 @@ const upload = multer({
   },
 });
 
-function applyRateLimitHeaders(res: Response, snapshot: QuotaSnapshot) {
-  for (const [key, value] of Object.entries(buildRateLimitHeaders(snapshot))) {
-    res.setHeader(key, value);
-  }
-}
-
 async function createApp() {
   const app = express();
-  const { aiLimiter, globalAiLimiter, uploadLimiter } = getSharedRateLimiters();
+  const { aiLimiter, uploadLimiter } = getSharedRateLimiters();
 
   app.set("trust proxy", 1);
 
@@ -74,18 +84,155 @@ async function createApp() {
       status: "ok",
       runtime: "node",
       configured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+      databaseConfigured: isPostgresConfigured(),
       maxUploadBytes: getUploadMaxBytes(),
       directUploadMaxBytes: getDirectUploadMaxBytes(),
       blobUploadEnabled: isBlobUploadEnabled(),
     });
   });
 
-  app.get("/api/quota", (req: Request, res: Response) => {
-    const clientKey = getClientKey(req);
-    const snapshot = aiLimiter.getQuota(clientKey);
-    applyRateLimitHeaders(res, snapshot);
+  app.get("/api/quota", async (req: Request, res: Response) => {
+    try {
+      const clientKey = getClientKey(req);
+      const identity = await resolveUserIdentity(req.headers.cookie, clientKey);
+      if (identity.setCookieHeader) {
+        res.setHeader("Set-Cookie", identity.setCookieHeader);
+      }
+      res.setHeader("X-RateLimit-Limit", String(identity.status.totalQuota));
+      res.setHeader("X-RateLimit-Remaining", String(identity.status.remainingQuota));
+      res.setHeader("Cache-Control", "no-store");
+      res.json(identity.status);
+    } catch (error) {
+      console.error("Error fetching user quota:", error);
+      res.status(500).json({ error: "Gagal memuat status kuota pengguna." });
+    }
+  });
+
+  app.post("/api/redeem", async (req: Request, res: Response) => {
+    const body = req.body as { code?: unknown } | undefined;
+    if (typeof body?.code !== "string" || !body.code.trim()) {
+      res.status(400).json({ error: "Masukkan kode voucher terlebih dahulu." });
+      return;
+    }
+
+    try {
+      const clientKey = getClientKey(req);
+      const result = await redeemVoucherForUser(
+        req.headers.cookie,
+        clientKey,
+        body.code
+      );
+      if (result.setCookieHeader) {
+        res.setHeader("Set-Cookie", result.setCookieHeader);
+      }
+      if (!result.ok) {
+        res.status(400).json({ error: result.message, quota: result.status });
+        return;
+      }
+      res.json({
+        ok: true,
+        message: result.message,
+        addedQuota: result.addedQuota,
+        quota: result.status,
+      });
+    } catch (error) {
+      console.error("Error redeeming voucher:", error);
+      res.status(500).json({ error: "Gagal memverifikasi kode voucher." });
+    }
+  });
+
+  app.post("/api/admin/login", (req: Request, res: Response) => {
+    if (!isAdminConfigured()) {
+      res.status(503).json({
+        error: "ADMIN_SECRET belum dikonfigurasi pada environment variables.",
+      });
+      return;
+    }
+    const body = req.body as { password?: unknown } | undefined;
+    if (typeof body?.password !== "string" || !verifyAdminPassword(body.password)) {
+      res.status(401).json({ error: "Password admin salah." });
+      return;
+    }
+    const token = createAdminSessionToken();
+    res.setHeader("Set-Cookie", buildAdminCookieHeader(token));
     res.setHeader("Cache-Control", "no-store");
-    res.json(snapshot);
+    res.json({ ok: true, token });
+  });
+
+  app.delete("/api/admin/login", (_req: Request, res: Response) => {
+    res.setHeader("Set-Cookie", buildClearAdminCookieHeader());
+    res.json({ ok: true });
+  });
+
+  app.get("/api/admin/overview", async (req: Request, res: Response) => {
+    if (!isRequestAdminAuthorized(req.headers)) {
+      res.status(401).json({ error: "Unauthorized." });
+      return;
+    }
+    try {
+      const q = typeof req.query.q === "string" ? req.query.q : undefined;
+      const overview = await adminGetOverview(q);
+      res.setHeader("Cache-Control", "no-store");
+      res.json(overview);
+    } catch (error) {
+      console.error("Admin overview error:", error);
+      res.status(500).json({ error: "Gagal memuat data dashboard admin." });
+    }
+  });
+
+  app.post("/api/admin/topup", async (req: Request, res: Response) => {
+    if (!isRequestAdminAuthorized(req.headers)) {
+      res.status(401).json({ error: "Unauthorized." });
+      return;
+    }
+    const body = req.body as {
+      userCode?: unknown;
+      amount?: unknown;
+      note?: unknown;
+      setBlocked?: unknown;
+    };
+    try {
+      const user = await adminTopUpUser({
+        userCode: String(body?.userCode || ""),
+        amount: Number(body?.amount ?? 0),
+        note: typeof body?.note === "string" ? body.note : undefined,
+        setBlocked:
+          typeof body?.setBlocked === "boolean" ? body.setBlocked : undefined,
+      });
+      res.json({ ok: true, user });
+    } catch (error) {
+      res.status(400).json({
+        error:
+          error instanceof Error
+            ? error.message
+            : "Gagal memperbarui kuota pengguna.",
+      });
+    }
+  });
+
+  app.post("/api/admin/vouchers", async (req: Request, res: Response) => {
+    if (!isRequestAdminAuthorized(req.headers)) {
+      res.status(401).json({ error: "Unauthorized." });
+      return;
+    }
+    const body = req.body as {
+      quotaAmount?: unknown;
+      count?: unknown;
+      note?: unknown;
+    };
+    try {
+      const vouchers = await adminCreateVouchers({
+        quotaAmount: Number(body?.quotaAmount ?? 0),
+        count: body?.count !== undefined ? Number(body.count) : 1,
+        note: typeof body?.note === "string" ? body.note : undefined,
+      });
+      res.json({ ok: true, vouchers });
+    } catch (error) {
+      res.status(400).json({
+        error:
+          error instanceof Error ? error.message : "Gagal membuat voucher.",
+      });
+    }
   });
 
   app.post("/api/convert-document", (req: Request, res: Response) => {
@@ -131,40 +278,35 @@ async function createApp() {
       }
 
       const needsAi = requiresAiForDocument(file.originalname, file.mimetype);
+      let consumedUserCode: string | null = null;
+
       if (needsAi) {
         if (!aiLimiter.tryAcquireConcurrency(clientKey)) {
           res.status(429).json({
             error:
               "Masih ada proses AI yang sedang berjalan dari perangkat Anda. Tunggu proses sebelumnya selesai.",
-            quota: aiLimiter.getQuota(clientKey),
           });
           return;
         }
 
-        if (globalAiLimiter.getQuota("global").remainingDay === 0) {
+        const quotaCheck = await consumeUserQuota(
+          req.headers.cookie,
+          clientKey,
+          "convert_ai"
+        );
+        if (quotaCheck.setCookieHeader) {
+          res.setHeader("Set-Cookie", quotaCheck.setCookieHeader);
+        }
+        if (!quotaCheck.allowed) {
           aiLimiter.releaseConcurrency(clientKey);
-          res.status(429).json({
-            error:
-              "Kuota harian bersama aplikasi ini sedang penuh. Silakan coba lagi nanti.",
-            quota: aiLimiter.getQuota(clientKey),
+          res.status(402).json({
+            error: quotaCheck.reason,
+            code: "QUOTA_EXCEEDED",
+            quota: quotaCheck.status,
           });
           return;
         }
-
-        const aiCheck = aiLimiter.consume(clientKey);
-        applyRateLimitHeaders(res, aiCheck.snapshot);
-        if (!aiCheck.allowed) {
-          aiLimiter.releaseConcurrency(clientKey);
-          res.setHeader("Retry-After", String(aiCheck.retryAfterSec));
-          res.status(429).json({
-            error: aiCheck.reason,
-            retryAfterSec: aiCheck.retryAfterSec,
-            quota: aiCheck.snapshot,
-          });
-          return;
-        }
-
-        globalAiLimiter.consume("global");
+        consumedUserCode = quotaCheck.status.userCode;
       }
 
       const sse = startExpressSseStream(res);
@@ -181,6 +323,9 @@ async function createApp() {
         sse.sendEvent("result", result);
       } catch (error) {
         console.error("Error converting document:", error);
+        if (consumedUserCode) {
+          await refundUserQuota(consumedUserCode, "refund_convert_error");
+        }
         sse.sendEvent("error", {
           error: formatGeminiErrorMessage(error, "convert"),
         });
@@ -206,37 +351,30 @@ async function createApp() {
       res.status(429).json({
         error:
           "Masih ada proses pembuatan mind map yang sedang berjalan dari perangkat Anda. Tunggu sebentar hingga selesai.",
-        quota: aiLimiter.getQuota(clientKey),
       });
       return;
     }
 
-    if (globalAiLimiter.getQuota("global").remainingDay === 0) {
+    const quotaCheck = await consumeUserQuota(
+      req.headers.cookie,
+      clientKey,
+      "mindmap"
+    );
+    if (quotaCheck.setCookieHeader) {
+      res.setHeader("Set-Cookie", quotaCheck.setCookieHeader);
+    }
+
+    if (!quotaCheck.allowed) {
       aiLimiter.releaseConcurrency(clientKey);
-      res.status(429).json({
-        error:
-          "Kuota harian bersama aplikasi ini sedang penuh. Silakan coba lagi nanti.",
-        quota: aiLimiter.getQuota(clientKey),
+      res.status(402).json({
+        error: quotaCheck.reason,
+        code: "QUOTA_EXCEEDED",
+        quota: quotaCheck.status,
       });
       return;
     }
 
-    const aiCheck = aiLimiter.consume(clientKey);
-    applyRateLimitHeaders(res, aiCheck.snapshot);
-
-    if (!aiCheck.allowed) {
-      aiLimiter.releaseConcurrency(clientKey);
-      res.setHeader("Retry-After", String(aiCheck.retryAfterSec));
-      res.status(429).json({
-        error: aiCheck.reason,
-        retryAfterSec: aiCheck.retryAfterSec,
-        quota: aiCheck.snapshot,
-      });
-      return;
-    }
-
-    globalAiLimiter.consume("global");
-
+    const userCode = quotaCheck.status.userCode;
     const sse = startExpressSseStream(res);
 
     try {
@@ -244,6 +382,7 @@ async function createApp() {
       sse.sendEvent("result", mindMap);
     } catch (error) {
       console.error("Error generating mind map:", error);
+      await refundUserQuota(userCode, "refund_mindmap_error");
       sse.sendEvent("error", {
         error: formatGeminiErrorMessage(error, "mindmap"),
       });

@@ -1,18 +1,29 @@
-import {
-  buildRateLimitHeaders,
-  getClientKeyFromHeaders,
-  getSharedRateLimiters,
-} from "../server/rateLimiter.js";
+import { resolveUserIdentity } from "../server/quotaStore.js";
+import { getClientKeyFromHeaders } from "../server/rateLimiter.js";
 
 export async function GET(request: Request): Promise<Response> {
-  const { aiLimiter } = getSharedRateLimiters();
-  const clientKey = getClientKeyFromHeaders(request.headers);
-  const snapshot = aiLimiter.getQuota(clientKey);
+  try {
+    const clientIp = getClientKeyFromHeaders(request.headers);
+    const identity = await resolveUserIdentity(
+      request.headers.get("cookie"),
+      clientIp
+    );
 
-  return Response.json(snapshot, {
-    headers: {
-      ...buildRateLimitHeaders(snapshot),
+    const headers: Record<string, string> = {
       "Cache-Control": "no-store",
-    },
-  });
+      "X-RateLimit-Limit": String(identity.status.totalQuota),
+      "X-RateLimit-Remaining": String(identity.status.remainingQuota),
+    };
+    if (identity.setCookieHeader) {
+      headers["Set-Cookie"] = identity.setCookieHeader;
+    }
+
+    return Response.json(identity.status, { headers });
+  } catch (error) {
+    console.error("Error fetching user quota:", error);
+    return Response.json(
+      { error: "Gagal memuat status kuota pengguna." },
+      { status: 500 }
+    );
+  }
 }

@@ -5,12 +5,15 @@ import {
   convertDocumentFile,
   fetchUserQuota,
   fetchApiHealth,
+  QuotaExceededError,
   type ConvertedDocumentResult,
   type UserQuotaStatus,
 } from './services/geminiService';
 import MindMap from './components/MindMap';
 import Loader from './components/Loader';
 import WelcomeScreen from './components/WelcomeScreen';
+import QuotaLockedScreen from './components/QuotaLockedScreen';
+import AdminPanel from './components/AdminPanel';
 import DocumentConverterModal, {
   ACCEPTED_DOCUMENT_TYPES,
   downloadMarkdownFile,
@@ -84,8 +87,14 @@ const App: React.FC = () => {
   const [viewMode, setViewMode] = useState<ViewMode>('split');
   const [hasEnteredApp, setHasEnteredApp] = useState<boolean>(false);
   const [quota, setQuota] = useState<UserQuotaStatus | null>(null);
+  const [isTopUpModalOpen, setIsTopUpModalOpen] = useState<boolean>(false);
+  const [copiedUserCode, setCopiedUserCode] = useState<boolean>(false);
   const [maxUploadBytes, setMaxUploadBytes] = useState<number>(20 * 1024 * 1024);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const isAdminRoute =
+    typeof window !== 'undefined' &&
+    window.location.pathname.replace(/\/+$/, '') === '/admin';
 
   const refreshQuota = useCallback(async () => {
     const status = await fetchUserQuota();
@@ -95,18 +104,14 @@ const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    if (isAdminRoute) return;
     void fetchApiHealth().then((health) => {
       if (health?.maxUploadBytes) {
         setMaxUploadBytes(health.maxUploadBytes);
       }
     });
-  }, []);
-
-  useEffect(() => {
-    if (hasEnteredApp) {
-      void refreshQuota();
-    }
-  }, [hasEnteredApp, refreshQuota]);
+    void refreshQuota();
+  }, [isAdminRoute, refreshQuota]);
 
   const runMindMapGeneration = useCallback(async (textToProcess: string) => {
     if (!textToProcess.trim()) {
@@ -125,7 +130,12 @@ const App: React.FC = () => {
       setMindMapData(data);
       setViewMode('mindmap');
     } catch (err) {
-      if (err instanceof Error) {
+      if (err instanceof QuotaExceededError) {
+        if (err.quota) {
+          setQuota(err.quota);
+        }
+        setError(err.message);
+      } else if (err instanceof Error) {
         setError(err.message);
       } else {
         setError('An unknown error occurred.');
@@ -227,6 +237,12 @@ Outer Planets (Ice Giants):
         detectedFormat: converted.detectedFormat,
       });
     } catch (err) {
+      if (err instanceof QuotaExceededError) {
+        if (err.quota) {
+          setQuota(err.quota);
+        }
+        setIsTopUpModalOpen(true);
+      }
       setError(
         err instanceof Error
           ? err.message
@@ -277,8 +293,26 @@ Outer Planets (Ice Giants):
   };
 
 
+  if (isAdminRoute) {
+    return <AdminPanel />;
+  }
+
   if (!hasEnteredApp) {
     return <WelcomeScreen onEnter={() => setHasEnteredApp(true)} />;
+  }
+
+  if (quota?.isLocked && !mindMapData && !isLoading) {
+    return (
+      <QuotaLockedScreen
+        quota={quota}
+        onQuotaUpdated={(next) => {
+          setQuota(next);
+          setError(null);
+        }}
+        onRefreshQuota={refreshQuota}
+        onBackHome={() => setHasEnteredApp(false)}
+      />
+    );
   }
 
   return (
@@ -505,25 +539,43 @@ Outer Planets (Ice Giants):
           </div>
 
           {quota && (
-            <div className="mt-2.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-xs text-slate-400 tabular-nums shrink-0">
-              <span>
-                Sisa kuota AI Anda:{' '}
-                <strong
-                  className={
-                    quota.remainingDay === 0 || quota.remainingWindow === 0
-                      ? 'text-red-400 font-semibold'
-                      : quota.remainingDay <= 3 || quota.remainingWindow <= 1
-                      ? 'text-amber-300 font-semibold'
-                      : 'text-slate-200 font-semibold'
-                  }
+            <div className="mt-2.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 text-xs text-slate-400 tabular-nums shrink-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <span>
+                  Sisa kuota AI Anda:{' '}
+                  <strong
+                    className={
+                      quota.remainingQuota === 0
+                        ? 'text-red-400 font-semibold'
+                        : quota.remainingQuota <= 1
+                        ? 'text-amber-300 font-semibold'
+                        : 'text-slate-200 font-semibold'
+                    }
+                  >
+                    {quota.remainingQuota}/{quota.totalQuota}
+                  </strong>
+                </span>
+                <span aria-hidden="true" className="text-slate-600">·</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(quota.userCode);
+                    setCopiedUserCode(true);
+                    setTimeout(() => setCopiedUserCode(false), 1800);
+                  }}
+                  className="font-mono text-slate-300 hover:text-sky-300 transition-colors cursor-pointer"
+                  title="Klik untuk menyalin ID Pengguna Anda"
                 >
-                  {quota.remainingDay}/{quota.limitDay}
-                </strong>{' '}
-                hari ini
-              </span>
-              <span>
-                Batas cepat: {quota.remainingWindow}/{quota.limitWindow} per {quota.windowMinutes} menit
-              </span>
+                  ID: {quota.userCode} {copiedUserCode ? '✓' : ''}
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsTopUpModalOpen(true)}
+                className="text-emerald-400 hover:text-emerald-300 font-semibold transition-colors cursor-pointer"
+              >
+                {quota.isLocked ? '🔒 Kuota Habis · Top-Up WA' : '+ Isi Kuota / Voucher'}
+              </button>
             </div>
           )}
         </section>
@@ -624,6 +676,19 @@ Outer Planets (Ice Giants):
         onApplyMarkdown={handleApplyConvertedMarkdown}
         maxUploadBytes={maxUploadBytes}
       />
+
+      {quota && isTopUpModalOpen && (
+        <QuotaLockedScreen
+          quota={quota}
+          isModal
+          onCloseModal={() => setIsTopUpModalOpen(false)}
+          onQuotaUpdated={(next) => {
+            setQuota(next);
+            setError(null);
+          }}
+          onRefreshQuota={refreshQuota}
+        />
+      )}
     </div>
   );
 };

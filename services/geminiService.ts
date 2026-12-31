@@ -3,10 +3,32 @@ import type { MindMapNode } from '../types';
 
 const DEFAULT_DIRECT_UPLOAD_MAX_BYTES = Math.floor(3.8 * 1024 * 1024);
 
+export class QuotaExceededError extends Error {
+  quota?: UserQuotaStatus;
+  constructor(message: string, quota?: UserQuotaStatus) {
+    super(message);
+    this.name = 'QuotaExceededError';
+    this.quota = quota;
+  }
+}
+
 async function parseApiResponse<T>(response: Response, fallbackError: string): Promise<T> {
   const contentType = (response.headers.get('content-type') || '').toLowerCase();
 
   if (!response.ok) {
+    if (response.status === 402) {
+      const data = await response.json().catch(() => null);
+      const message =
+        data && typeof data === 'object' && 'error' in data && typeof data.error === 'string'
+          ? data.error
+          : 'Kuota pemakaian Anda telah habis. Silakan hubungi admin via WhatsApp untuk top-up kuota.';
+      const quota =
+        data && typeof data === 'object' && 'quota' in data
+          ? (data.quota as UserQuotaStatus)
+          : undefined;
+      throw new QuotaExceededError(message, quota);
+    }
+
     if (response.status === 413) {
       const data = await response.json().catch(() => null);
       if (data && typeof data === 'object' && 'error' in data && typeof data.error === 'string') {
@@ -128,6 +150,7 @@ export interface ApiHealthStatus {
   status: string;
   runtime: 'vercel' | 'node';
   configured: boolean;
+  databaseConfigured?: boolean;
   maxUploadBytes: number;
   directUploadMaxBytes?: number;
   blobUploadEnabled?: boolean;
@@ -210,6 +233,16 @@ export const convertDocumentFile = async (file: File): Promise<ConvertedDocument
 };
 
 export interface UserQuotaStatus {
+  userCode: string;
+  remainingQuota: number;
+  totalQuota: number;
+  usedCount: number;
+  paidQuotaAdded: number;
+  freeQuotaLimit: number;
+  isLocked: boolean;
+  isBlocked: boolean;
+  whatsappNumber: string;
+  note?: string | null;
   remainingWindow: number;
   limitWindow: number;
   windowMinutes: number;
@@ -220,10 +253,41 @@ export interface UserQuotaStatus {
 
 export const fetchUserQuota = async (): Promise<UserQuotaStatus | null> => {
   try {
-    const response = await fetch('/api/quota');
+    const response = await fetch('/api/quota', { cache: 'no-store' });
     if (!response.ok) return null;
     return (await response.json()) as UserQuotaStatus;
   } catch {
     return null;
   }
+};
+
+export interface RedeemVoucherResponse {
+  ok: boolean;
+  message: string;
+  addedQuota?: number;
+  quota?: UserQuotaStatus;
+}
+
+export const redeemVoucherCode = async (code: string): Promise<RedeemVoucherResponse> => {
+  const response = await fetch('/api/redeem', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ code }),
+  });
+
+  const data = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!response.ok) {
+    throw new Error(
+      typeof data.error === 'string'
+        ? data.error
+        : 'Gagal mengaktifkan kode voucher.'
+    );
+  }
+
+  return {
+    ok: true,
+    message: typeof data.message === 'string' ? data.message : 'Voucher berhasil diaktifkan!',
+    addedQuota: typeof data.addedQuota === 'number' ? data.addedQuota : undefined,
+    quota: data.quota as UserQuotaStatus | undefined,
+  };
 };
